@@ -7,7 +7,7 @@
 
   const state = {
     tracks: [],
-    settings: { width: 4, opacity: 0.9, showWaypoints: true, showKm: false, showArrows: false, gradient: false },
+    settings: { width: 4, opacity: 0.9, showWaypoints: true, showKm: false, showArrows: false, showOverlaps: true, gradient: false },
     panel: { visible: true, collapsed: false },
   };
 
@@ -236,13 +236,17 @@
       if (dx > 0.5) dx -= 1; else if (dx < -0.5) dx += 1;
       return [dx * world + w / 2, (y - cy) * world + h / 2];
     };
-    const { width, opacity, showWaypoints, showKm, showArrows, gradient } = state.settings;
+    const { width, opacity, showWaypoints, showKm, showArrows, showOverlaps, gradient } = state.settings;
     const pad = 50;
     const pxPerKm = (world / 40075.016686) / Math.cos((v.lat * Math.PI) / 180);
     const kmStep = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000].find((s) => s * pxPerKm >= 45) || 2000;
     const onScreen = (p) => p[0] > -pad && p[0] < w + pad && p[1] > -pad && p[1] < h + pad;
 
-    for (const t of state.tracks) {
+    const overlapGrid = showOverlaps && state.tracks.filter((t) => t.visible).length > 1 ? new Map() : null;
+    const overlapSeen = overlapGrid ? new Set() : null;
+
+    for (let ti = 0; ti < state.tracks.length; ti++) {
+      const t = state.tracks[ti];
       if (!t.visible) continue;
       const [bx1, by1] = toPx(t.bounds[2], t.bounds[1]);
       const [bx2, by2] = toPx(t.bounds[0], t.bounds[3]);
@@ -268,6 +272,7 @@
         return out;
       });
       hitTracks.push({ t, paths, fracs, total, pxPerKm, color: gradient ? null : t.color });
+      if (overlapGrid) addPathToOverlapGrid(paths, ti, overlapGrid, overlapSeen);
       if (gradient) {
         // Bucket line pieces by progress and draw in order, so later passes sit on top with their own casing.
         const BINS = 48;
@@ -327,6 +332,7 @@
         }
       }
     }
+    if (overlapGrid) drawOverlapMarkers(overlapGrid, onScreen);
     ctx.globalAlpha = 1;
   }
 
@@ -429,6 +435,142 @@
     ctx.stroke();
   }
 
+  function starPath(x, y, outer, inner) {
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 ? inner : outer;
+      const a = -Math.PI / 2 + (i * Math.PI) / 5;
+      const px = x + Math.cos(a) * r;
+      const py = y + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  // ---------- Overlap markers ----------
+
+  // Screen-space occupancy grid. Each sampled point is dilated into its 3×3
+  // neighbourhood so tracks that pass within roughly one cell of each other
+  // end up in the same cell, even if their GPX vertices do not exactly coincide.
+  const OVERLAP_CELL = 12;
+
+  function overlapKey(ix, iy) { return ix + "," + iy; }
+
+  function addOverlapSample(x, y, ti, grid, seen) {
+    const bx = Math.floor(x / OVERLAP_CELL);
+    const by = Math.floor(y / OVERLAP_CELL);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const ix = bx + dx, iy = by + dy;
+        const key = overlapKey(ix, iy);
+        const seenKey = ti + ":" + key;
+        if (seen.has(seenKey)) continue;
+        seen.add(seenKey);
+        let cell = grid.get(key);
+        if (!cell) { cell = { ix, iy, key, tracks: new Set() }; grid.set(key, cell); }
+        cell.tracks.add(ti);
+      }
+    }
+  }
+
+  function addPathToOverlapGrid(paths, ti, grid, seen) {
+    for (const p of paths) {
+      if (!p.length) continue;
+      let px = p[0], py = p[1];
+      addOverlapSample(px, py, ti, grid, seen);
+      for (let i = 2; i < p.length; i += 2) {
+        const x = p[i], y = p[i + 1];
+        const steps = Math.min(2000, Math.max(1, Math.ceil(Math.hypot(x - px, y - py) / OVERLAP_CELL)));
+        for (let s = 1; s <= steps; s++) {
+          const f = s / steps;
+          addOverlapSample(px + (x - px) * f, py + (y - py) * f, ti, grid, seen);
+        }
+        px = x; py = y;
+      }
+    }
+  }
+
+  function drawOverlapMarkers(grid, onScreen) {
+    const cells = [];
+    for (const c of grid.values()) if (c.tracks.size >= 2) cells.push(c);
+    if (!cells.length) return;
+
+    // Merge neighbouring cells so one continuous shared stretch gets one badge.
+    const byKey = new Map(cells.map((c) => [c.key, c]));
+    const parent = new Map(cells.map((c) => [c.key, c.key]));
+    const find = (k) => {
+      let r = k;
+      while (parent.get(r) !== r) r = parent.get(r);
+      while (parent.get(k) !== k) { const n = parent.get(k); parent.set(k, r); k = n; }
+      return r;
+    };
+    for (const c of cells) {
+      for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [1, -1]]) {
+        const n = byKey.get(overlapKey(c.ix + dx, c.iy + dy));
+        if (n) {
+          const a = find(c.key), b = find(n.key);
+          if (a !== b) parent.set(a, b);
+        }
+      }
+    }
+
+    const groups = new Map();
+    for (const c of cells) {
+      const root = find(c.key);
+      let g = groups.get(root);
+      if (!g) { g = { count: 0, cells: [] }; groups.set(root, g); }
+      g.cells.push(c);
+      if (c.tracks.size > g.count) g.count = c.tracks.size;
+    }
+
+    const candidates = [];
+    for (const g of groups.values()) {
+      // Use the busiest cells for the position, so the label always reports a
+      // count that actually occurs at the badge location.
+      const top = g.cells.filter((c) => c.tracks.size === g.count);
+      const mx = top.reduce((s, c) => s + (c.ix + 0.5) * OVERLAP_CELL, 0) / top.length;
+      const my = top.reduce((s, c) => s + (c.iy + 0.5) * OVERLAP_CELL, 0) / top.length;
+      // Snap to a real overlapping cell, not the empty space between cells.
+      const rep = top.reduce((best, c) => {
+        const d = Math.hypot((c.ix + 0.5) * OVERLAP_CELL - mx, (c.iy + 0.5) * OVERLAP_CELL - my);
+        return d < best.d ? { c, d } : best;
+      }, { c: top[0], d: Infinity }).c;
+      const x = (rep.ix + 0.5) * OVERLAP_CELL;
+      const y = (rep.iy + 0.5) * OVERLAP_CELL;
+      if (onScreen([x, y])) candidates.push({ x, y, count: g.count });
+    }
+    candidates.sort((a, b) => b.count - a.count || a.y - b.y || a.x - b.x);
+
+    const chosen = [];
+    for (const c of candidates) {
+      if (chosen.some((p) => Math.hypot(p.x - c.x, p.y - c.y) < 32)) continue;
+      chosen.push(c);
+    }
+
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const c of chosen) {
+      const label = String(c.count);
+      const outer = Math.max(14, label.length * 5 + 7);
+      ctx.font = `700 ${label.length > 1 ? 9 : 11}px Roboto, Arial, sans-serif`;
+      ctx.shadowColor = "rgba(0,0,0,.35)";
+      ctx.shadowBlur = 4;
+      ctx.shadowOffsetY = 1;
+      starPath(c.x, c.y, outer, outer * 0.48);
+      ctx.fillStyle = "#ffeb3b";
+      ctx.fill();
+      ctx.shadowColor = "transparent";
+      ctx.lineWidth = 2.5;
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = "#5d5000";
+      ctx.stroke();
+      ctx.fillStyle = "#202124";
+      ctx.fillText(label, c.x, c.y + 0.5);
+    }
+    ctx.restore();
+  }
+
   // ---------- Fit to bounds ----------
 
   function fitBounds(bounds) {
@@ -511,6 +653,7 @@
             <label><input class="wpts" type="checkbox"> Show waypoints</label>
             <label><input class="km" type="checkbox"> Show KM markers</label>
             <label><input class="arrows" type="checkbox"> Show direction arrows</label>
+            <label><input class="overlaps" type="checkbox"> Show overlap markers</label>
             <label><input class="grad" type="checkbox"> Colour by progress
               <span style="flex:1;height:6px;border-radius:3px;background:linear-gradient(90deg,hsl(240,90%,48%),hsl(180,90%,48%),hsl(120,90%,40%),hsl(60,90%,48%),hsl(0,90%,48%))"></span></label>
           </div>
@@ -530,6 +673,7 @@
     $(".wpts").onchange = (e) => { state.settings.showWaypoints = e.target.checked; saveSettings(); draw(); };
     $(".km").onchange = (e) => { state.settings.showKm = e.target.checked; saveSettings(); draw(); };
     $(".arrows").onchange = (e) => { state.settings.showArrows = e.target.checked; saveSettings(); draw(); };
+    $(".overlaps").onchange = (e) => { state.settings.showOverlaps = e.target.checked; saveSettings(); draw(); };
     $(".grad").onchange = (e) => { state.settings.gradient = e.target.checked; saveSettings(); draw(); };
     document.documentElement.appendChild(panelHost);
   }
@@ -549,6 +693,7 @@
     $(".wpts").checked = state.settings.showWaypoints;
     $(".km").checked = state.settings.showKm;
     $(".arrows").checked = state.settings.showArrows;
+    $(".overlaps").checked = state.settings.showOverlaps;
     $(".grad").checked = state.settings.gradient;
     renderStatus();
 

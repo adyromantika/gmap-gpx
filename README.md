@@ -16,6 +16,7 @@ Runs entirely locally: there are no servers, no API keys, and no network request
 - Use the sliders to set line width and opacity, and the checkbox to show or hide waypoints.
 - **Show KM markers** adds numbered distance markers along each track. The spacing changes with zoom (1, 2, 5, 10 km…) so markers don't crowd together.
 - **Show direction arrows** adds arrowheads along each track pointing in the direction of travel.
+- **Show overlap markers** adds a bright yellow star with a number where two or more visible tracks meet or follow the same path. The number is how many tracks overlap there; hiding a track removes its overlaps.
 - **Colour by progress** colours each track from blue (start) through green and yellow to red (end). Later parts of a track are drawn on top, so where a route overlaps itself you can tell which pass is which. KM markers use the same colours.
 - **Hover** over a route to see the distance from the start and the percentage of the route completed at that point. Where a route passes the same spot more than once, every pass is listed. With several tracks visible, each track's name is shown.
 - The start of a track is marked green and the end red.
